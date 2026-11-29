@@ -11,7 +11,8 @@
  *   4. closes the round in every city at once and measures close -> ROUND_SCORED;
  *   5. prints p50/p95/max of "Generate" -> image visible and the errors, per city, and checks the gates.
  *
- * --real caps the total real generations (target + calibration anchors + attempts) at 40.
+ * --real caps the total real generations (target + calibration anchors + attempts) at 40; --real-cap N changes it
+ * (owner decision D-030, 2026-11-27: one event-shape run on production with --real-cap 310).
  * Admin tokens come from the environment: PB_ADMIN_TOKEN_<CITY> (e.g. PB_ADMIN_TOKEN_MDE). Tokens and prompts are
  * never printed.
  */
@@ -38,7 +39,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 public final class LoadTest {
 
-    static final int REAL_CAP = 40;
+    static final int DEFAULT_REAL_CAP = 40;
     static final long POLL_MS = 1500;
     static final long ADMIN_POLL_MS = 2000;
     static final double GATE_P95_MS = 15_000;
@@ -68,6 +69,8 @@ public final class LoadTest {
     int thinkMaxSec = 20;
     int anchors = 6;
     boolean real;
+    int realCap = DEFAULT_REAL_CAP;
+    boolean realCapSet;
     boolean reset;
     boolean playersSet;
 
@@ -145,6 +148,7 @@ public final class LoadTest {
                 }
                 case "--anchors" -> anchors = Integer.parseInt(args[++i]);
                 case "--real" -> real = true;
+                case "--real-cap" -> { realCap = Integer.parseInt(args[++i]); realCapSet = true; }
                 case "--reset" -> reset = true;
                 case "-h", "--help" -> {
                     usage();
@@ -161,6 +165,10 @@ public final class LoadTest {
             System.err.println("Invalid option values");
             return false;
         }
+        if (realCapSet && (!real || realCap < 1)) {
+            System.err.println("--real-cap needs --real and a value of at least 1");
+            return false;
+        }
         return true;
     }
 
@@ -175,6 +183,7 @@ public final class LoadTest {
                   --think A-B      seconds between a player's result and its next attempt (default 5-20)
                   --anchors N      calibration anchors on the server (CALIBRATION_ANCHORS, default 6), for --real
                   --real           real providers: at most 40 generations in total (target + anchors + attempts)
+                  --real-cap N     with --real, the cap on real generations instead of 40 (each one is billed)
                   --reset          POST /api/admin/event/reset first (deletes EVERY city's data)
                 Env: PB_ADMIN_TOKEN_<CITY> for every city (e.g. PB_ADMIN_TOKEN_MDE, PB_ADMIN_TOKEN_BOG).""");
     }
@@ -195,10 +204,10 @@ public final class LoadTest {
             adminTokens.put(city, token);
         }
         if (real) {
-            int budget = REAL_CAP - 1 - anchors;
+            int budget = realCap - 1 - anchors;
             int perCity = budget / (cities.size() * attempts);
             if (perCity < 1) {
-                System.err.println("--real: the cap of " + REAL_CAP + " leaves no attempts");
+                System.err.println("--real: the cap of " + realCap + " leaves no attempts");
                 return false;
             }
             if (!playersSet || players > perCity) {
@@ -209,8 +218,8 @@ public final class LoadTest {
         System.out.printf(Locale.ROOT, "Load test %s against %s (%s): %d cities x %d players x %d attempts, window %d s,"
                 + " ramp %d s, think %d-%d s%s%n", runId, baseUrl, real ? "REAL providers" : "fake providers",
                 cities.size(), players, attempts, windowSec, rampSec, thinkMinSec, thinkMaxSec,
-                real ? ", planned generations " + planned + " (cap " + REAL_CAP + ")" : "");
-        if (real && planned > REAL_CAP) {
+                real ? ", planned generations " + planned + " (cap " + realCap + ")" : "");
+        if (real && planned > realCap) {
             System.err.println("--real: planned generations exceed the cap");
             return false;
         }
@@ -268,7 +277,7 @@ public final class LoadTest {
             System.err.println("Calibration did not become READY");
             return false;
         }
-        if (real && 1 + anchorCount + cities.size() * players * attempts > REAL_CAP) {
+        if (real && 1 + anchorCount + cities.size() * players * attempts > realCap) {
             System.err.println("--real: the server used " + anchorCount + " anchors (expected " + anchors
                     + "); stopping before any attempt so the cap holds. Re-run with --anchors " + anchorCount);
             return false;
@@ -384,7 +393,7 @@ public final class LoadTest {
                     String prompt = real ? REAL_PROMPTS[(index + k) % REAL_PROMPTS.length]
                             : String.format(Locale.ROOT, "load %s %d %d [sim=0.%02d]", s.code, index, k,
                                     30 + rnd.nextInt(65));
-                    if (real && realGenerations.incrementAndGet() > REAL_CAP) {
+                    if (real && realGenerations.incrementAndGet() > realCap) {
                         s.error("real cap reached");
                         over = true;
                         finished.countDown();
@@ -526,7 +535,7 @@ public final class LoadTest {
                 pct(all, 50) / 1000, pct(all, 95) / 1000, max(all) / 1000, totalRequests, windowUsed,
                 totalRequests / Math.max(1, windowUsed));
         if (real) {
-            System.out.println("Real generations requested: " + realGenerations.get() + " (cap " + REAL_CAP + ")");
+            System.out.println("Real generations requested: " + realGenerations.get() + " (cap " + realCap + ")");
         }
         System.out.printf(Locale.ROOT, "Gates (SPEC §13): every attempt done within %d s, p95 <= %.0f s, close -> scored"
                 + " <= %.0f s%s: %s%n", windowSec, GATE_P95_MS / 1000, GATE_SCORED_MS / 1000,
